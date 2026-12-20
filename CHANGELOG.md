@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-20)
+
+- Fixes Copilot Free on OpenCode 2.6: `github-copilot/auto` gave "Model unavailable", and an agent set to it quietly answered with the default model instead. OpenCode now builds its own Auto model only for plans with an Auto discount. The plugin adds "Auto (Copilot picks the model)" while it is active and routes it through Auto; on plans where OpenCode offers Auto itself, it leaves OpenCode's alone.
+- `OPENCODE_COPILOT_AUTO_DEBUG=<file>` now also says why a Copilot login couldn't be read, and which model each request asked for.
+- Tested with OpenCode 2.6.4 and 2.6.6.
+
 ## 0.2.0 (2026-11-28)
 
 - Keeps Copilot requests small on every Copilot account. OpenCode re-sends the whole chat with every message, photos included, and on a slow upload Copilot fails with "Timed out reading request body". Photos and files from earlier messages are now swapped for a short note while a request is over 400 KB (`OPENCODE_COPILOT_SLIM_KB`); the latest message keeps its own.

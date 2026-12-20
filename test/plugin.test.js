@@ -37,17 +37,22 @@ function setup({ user = FREE_USER, models, auto, credential = { token: "gho_test
   const plugin = createPlugin({ fetch, readCredential: async () => credential, now: () => clock, mode })
   const hooks = {}
   let transform
+  let providerTransform
   let reloads = 0
+  let providerReloads = 0
   const ctx = {
     session: {
       hook: async (name, fn, options) => { hooks[name] = { fn, options } },
       context: async () => [{ type: "user", text: "fix the failing test" }],
     },
     model: { transform: async (fn) => { transform = fn }, reload: async () => { reloads++ } },
+    provider: { transform: async (fn) => { providerTransform = fn }, reload: async () => { providerReloads++ } },
   }
   return {
     plugin, ctx, hooks, calls,
     get transform() { return transform },
+    get providerTransform() { return providerTransform },
+    providerReloads: () => providerReloads,
     advance: (ms) => { clock += ms },
     autoCount: () => autoCount,
     reloads: () => reloads,
@@ -63,6 +68,29 @@ function setup({ user = FREE_USER, models, auto, credential = { token: "gho_test
     },
   }
 }
+
+// OpenCode 2.6's provider draft: models.update creates a model that doesn't exist yet.
+function fakeProviders(models) {
+  const state = new Map(models.map((m) => [m.id, structuredClone(m)]))
+  return {
+    state,
+    get: (provider) => (provider === "github-copilot" ? { provider: { id: provider }, models: state } : undefined),
+    models: {
+      update: (provider, id, fn) => {
+        const m = state.get(id) ?? { id, providerID: provider, capabilities: { tools: false, input: ["text"], output: ["text"] } }
+        fn(m)
+        state.set(id, m)
+      },
+    },
+  }
+}
+
+const COPILOT_MODELS = [
+  { id: "mai-code-2-flash", type: "chat", package: "@opencode/ai/providers/openai-compatible-responses", settings: { baseURL: "https://c" }, limit: { context: 200000, input: 128000, output: 64000 } },
+  { id: "gpt-6-luna", type: "chat", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: "https://c" }, limit: { context: 128000, input: 100000, output: 16000 } },
+  { id: "claude-opus-5.5", type: "chat", package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://c/v1" }, limit: { context: 1000, input: 1000, output: 1000 } },
+  { id: "image-1", type: "image", package: "x", limit: {} },
+]
 
 function fakeModels(ids) {
   const state = new Map(ids.map((id) => [id, { id, enabled: false }]))
@@ -333,4 +361,99 @@ test("a model list rebuild that throws doesn't break setup", async () => {
   await t.plugin.setup(t.ctx)
   await new Promise((r) => setTimeout(r, 10))
   assert.equal((await t.resolve("gpt-6-luna")).model.id, "mai-code-2-flash")
+})
+
+test("free account: adds github-copilot/auto, built from the allowed models", async () => {
+  const t = setup()
+  await t.plugin.setup(t.ctx)
+  // Before the account check finishes, any Copilot login gets the auto model.
+  const early = fakeProviders(COPILOT_MODELS)
+  t.providerTransform(early)
+  assert.ok(early.state.get("auto"))
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(t.providerReloads(), 1)
+  const draft = fakeProviders(COPILOT_MODELS)
+  t.providerTransform(draft)
+  const auto = draft.state.get("auto")
+  assert.equal(auto.name, "Auto (Copilot picks the model)")
+  assert.equal(auto.enabled, true)
+  assert.equal(auto.package, "@opencode/ai/providers/openai-compatible")
+  assert.deepEqual(auto.capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
+  // Only allowed models count: claude-opus-5.5 is disabled for this account.
+  assert.deepEqual(auto.limit, { context: 128000, input: 100000, output: 16000 })
+})
+
+test("github-copilot/auto is routed through Auto", async () => {
+  const t = setup()
+  await t.plugin.setup(t.ctx)
+  const call = await t.resolve("auto")
+  assert.deepEqual(call.model, { providerID: "github-copilot", id: "mai-code-2-flash" })
+  assert.equal(t.request("mai-code-2-flash").headers["Copilot-Session-Token"], "auto-token-1")
+})
+
+test("OpenCode's own auto model is left as it is", async () => {
+  const t = setup()
+  await t.plugin.setup(t.ctx)
+  const own = { id: "auto", type: "chat", name: "Auto", package: "p" }
+  const draft = fakeProviders([...COPILOT_MODELS, own])
+  t.providerTransform(draft)
+  assert.deepEqual(draft.state.get("auto"), own)
+})
+
+test("paid plan: no auto model of ours, and auto is left to OpenCode", async () => {
+  const t = setup({ user: PAID_USER })
+  await t.plugin.setup(t.ctx)
+  await new Promise((r) => setTimeout(r, 10))
+  const draft = fakeProviders(COPILOT_MODELS)
+  t.providerTransform(draft)
+  assert.equal(draft.state.get("auto"), undefined)
+  assert.equal((await t.resolve("auto")).model.id, "auto")
+  assert.equal(t.autoCount(), 0)
+})
+
+test("paid plan: an auto model added before the check is taken back", async () => {
+  const t = setup({ user: PAID_USER })
+  await t.plugin.setup(t.ctx)
+  t.providerTransform(fakeProviders(COPILOT_MODELS)) // runs before the check finishes
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(t.providerReloads(), 1)
+  const draft = fakeProviders(COPILOT_MODELS)
+  t.providerTransform(draft)
+  assert.equal(draft.state.get("auto"), undefined)
+})
+
+test("no Copilot login: no auto model", async () => {
+  const t = setup({ credential: null })
+  await t.plugin.setup(t.ctx)
+  const draft = fakeProviders(COPILOT_MODELS)
+  t.providerTransform(draft)
+  assert.equal(draft.state.get("auto"), undefined)
+})
+
+test("a provider draft without models.update (older OpenCode) is left alone", async () => {
+  const t = setup()
+  await t.plugin.setup(t.ctx)
+  const draft = fakeProviders(COPILOT_MODELS)
+  delete draft.models
+  assert.doesNotThrow(() => t.providerTransform(draft))
+})
+
+test("an OpenCode without provider.transform still routes allowed models", async () => {
+  const t = setup()
+  delete t.ctx.provider
+  await t.plugin.setup(t.ctx)
+  assert.equal((await t.resolve("gpt-6-luna")).model.id, "mai-code-2-flash")
+})
+
+test("says in the debug log why a login can't be read", async () => {
+  const { readCredentialFromOpenCode } = await import("../index.js")
+  const lines = []
+  await readCredentialFromOpenCode({ integration: {} }, (l) => lines.push(l))
+  await readCredentialFromOpenCode({ integration: { connection: { active: async () => undefined, resolve: async () => undefined } } }, (l) => lines.push(l))
+  await readCredentialFromOpenCode({ integration: { connection: { active: async () => ({ id: "c" }), resolve: async () => ({ type: "key", key: "secret" }) } } }, (l) => lines.push(l))
+  assert.equal(lines.length, 3)
+  assert.match(lines[0], /no integration.connection API/)
+  assert.match(lines[1], /no active github-copilot connection/)
+  assert.match(lines[2], /no oauth token \(type=key/)
+  assert.ok(!lines.join("").includes("secret"))
 })

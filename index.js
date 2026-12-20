@@ -9,11 +9,14 @@
 // It turns on only when OpenCode can't serve the account by itself: GitHub marks
 // none of the account's models as pickable and none has an Auto discount. That is
 // Copilot Free today. It then:
+//   - adds `github-copilot/auto`, "Auto (Copilot picks the model)". OpenCode 2.6
+//     builds that model only for plans with an Auto discount, so on Free an agent
+//     with `model: github-copilot/auto` got "Model unavailable".
 //   - shows the chat models GitHub allows the account in the model picker,
 //     each labelled "· via Auto", since Auto decides which model answers
 //     whatever is picked. They all stay switched on: OpenCode refuses to run a
 //     hidden model, and Auto may pick any of them.
-//   - when one is used, asks Auto which model to run and routes the request
+//   - when auto or one of them is used, asks Auto which model to run and routes the request
 //     there with Auto's session token.
 // On any other account it does nothing, so OpenCode's own Copilot support is untouched.
 //
@@ -33,7 +36,7 @@
 import { createHash } from "node:crypto"
 import { appendFileSync } from "node:fs"
 
-export const VERSION = "0.2.0"
+export const VERSION = "0.3.0"
 const PROVIDER = "github-copilot"
 const USER_AGENT = `opencode-copilot-auto/${VERSION}`
 const API_VERSION = "2026-08-01" // what OpenCode 2.3 sends to the Copilot API
@@ -47,6 +50,8 @@ const TIMEOUT_MS = 15 * 1000
 const MAX_SESSIONS = 200
 const MAX_PROMPT_CHARS = 2000
 const VIA_AUTO = " · via Auto"
+const AUTO_ID = "auto"
+const AUTO_NAME = "Auto (Copilot picks the model)"
 const SLIM_DEFAULT_KB = 400
 const BODY_TIMEOUT = "timed out reading request body"
 const REMOVED_NOTE = "[An attachment sent earlier was removed from this request to keep the upload small. Ask the user to send it again if you need it.]"
@@ -115,14 +120,22 @@ function errorText(error) {
 // ---------- reading OpenCode's Copilot login ----------
 
 // Uses OpenCode's own integration API, so the plugin never touches its database.
-export async function readCredentialFromOpenCode(ctx) {
+export async function readCredentialFromOpenCode(ctx, log = () => {}) {
   const connections = ctx?.integration?.connection
-  if (typeof connections?.active !== "function" || typeof connections?.resolve !== "function") return undefined
+  if (typeof connections?.active !== "function" || typeof connections?.resolve !== "function") {
+    log(`login: no integration.connection API (ctx keys: ${Object.keys(ctx ?? {}).join(", ")}; ` +
+      `integration keys: ${Object.keys(ctx?.integration ?? {}).join(", ")}; ` +
+      `connection keys: ${Object.keys(connections ?? {}).join(", ")})`)
+    return undefined
+  }
   const connection = await connections.active(PROVIDER)
-  if (!connection) return undefined
+  if (!connection) { log(`login: no active ${PROVIDER} connection (got ${typeof connection})`); return undefined }
   const credential = await connections.resolve(connection)
   const token = credential?.type === "oauth" ? credential.refresh || credential.access : undefined
-  if (typeof token !== "string" || !token) return undefined
+  if (typeof token !== "string" || !token) {
+    log(`login: credential has no oauth token (type=${credential?.type}, keys=${Object.keys(credential ?? {}).join(", ")})`)
+    return undefined
+  }
   return { token, metadata: credential.metadata ?? {} }
 }
 
@@ -201,7 +214,7 @@ export function createPlugin(deps = {}) {
   async function currentLogin(ctx) {
     if (login && now() - login.at < CREDENTIAL_TTL_MS) return login
     let credential
-    try { credential = await readCredentialFrom(ctx) } catch (error) { log("reading the Copilot login failed: " + error.message) }
+    try { credential = await readCredentialFrom(ctx, log) } catch (error) { log("reading the Copilot login failed: " + error.message) }
     const key = credential ? createHash("sha256").update(credential.token).digest("hex").slice(0, 16) : undefined
     login = { credential, key, at: now() }
     return login
@@ -234,6 +247,14 @@ export function createPlugin(deps = {}) {
 
   function active(acct) {
     return mode !== "off" && acct.key !== undefined && (acct.needsAuto || mode === "always")
+  }
+
+  // Whether to offer the auto model: while the account check is still running,
+  // any Copilot login counts, so `github-copilot/auto` exists from the start.
+  function wantsAuto() {
+    if (mode === "off" || !login?.credential) return false
+    if (account && account.key === login.key) return active(account)
+    return true
   }
 
   async function promptFor(ctx, sessionID) {
@@ -334,19 +355,70 @@ export function createPlugin(deps = {}) {
     }, { providerID: PROVIDER })
   }
 
+  // Adds `github-copilot/auto` to OpenCode's provider list while the plugin is active
+  // and OpenCode has no auto model of its own. Auto decides the real model per session.
+  let autoAdded = false
+  function addAutoModel(draft) {
+    if (!wantsAuto()) return
+    const entry = draft?.get?.(PROVIDER)
+    const models = entry?.models
+    if (!models?.get || typeof draft.models?.update !== "function") return
+    if (models.get(AUTO_ID)) return // OpenCode offers Auto by itself
+    const all = [...models.values()].filter((m) => m && m.type !== "image")
+    const allowed = account?.models?.size ? all.filter((m) => account.models.has(m.id)) : []
+    const pool = allowed.length ? allowed : all
+    if (!pool.length) return
+    const template = pool.find((m) => typeof m.package === "string" && m.package.endsWith("/openai-compatible")) ?? pool[0]
+    const min = (key) => {
+      const values = pool.map((m) => m.limit?.[key]).filter((v) => typeof v === "number" && v > 0)
+      return values.length ? Math.min(...values) : undefined
+    }
+    draft.models.update(PROVIDER, AUTO_ID, (m) => {
+      m.name = AUTO_NAME
+      m.enabled = true
+      if (template.package) m.package = template.package
+      if (template.settings) m.settings = structuredClone(template.settings)
+      if (m.capabilities && typeof m.capabilities === "object") {
+        m.capabilities.tools = true
+        m.capabilities.input = ["text", "image"]
+        m.capabilities.output = ["text"]
+      }
+      const limit = { context: min("context"), input: min("input"), output: min("output") }
+      if (limit.context && limit.output) m.limit = Object.fromEntries(Object.entries(limit).filter(([, v]) => v))
+    })
+    autoAdded = true
+    log(`added ${PROVIDER}/${AUTO_ID} (${pool.length} models, template ${template.id})`)
+  }
+
   return {
     id: "copilot-auto",
     async setup(ctx) {
+      log(`setup ${VERSION}: ctx keys ${Object.keys(ctx ?? {}).join(", ")}`)
       if (slim) await setupSlim(ctx)
       if (mode === "off") return
       // Check the account now. OpenCode may have built its model list already,
       // so rebuild it once the allowed models are known, to unhide them.
+      await currentLogin(ctx)
       getAccount(ctx).then((acct) => {
-        if (!active(acct) || !acct.models.size || typeof ctx.model?.reload !== "function") return
-        try {
-          Promise.resolve(ctx.model.reload()).catch(() => {})
-        } catch {}
+        // Rebuild to unhide the allowed models, or to take back an auto model
+        // added before the check showed OpenCode serves this account by itself.
+        if (!(active(acct) && acct.models.size) && !autoAdded) return
+        for (const reload of [ctx.provider?.reload, ctx.model?.reload]) {
+          if (typeof reload !== "function") continue
+          try {
+            Promise.resolve(reload()).catch(() => {})
+          } catch {}
+        }
       })
+
+      // OpenCode 2.6 offers its own "auto" model only to plans with an Auto
+      // discount, so on Copilot Free `github-copilot/auto` is "Model unavailable".
+      // Add one, so the model resolve hook below can route it.
+      if (typeof ctx.provider?.transform === "function") {
+        await ctx.provider.transform((draft) => {
+          try { addAutoModel(draft) } catch (error) { log("adding the auto model failed: " + error.message) }
+        })
+      }
 
       if (typeof ctx.model?.transform === "function") {
         await ctx.model.transform((models) => {
@@ -366,8 +438,9 @@ export function createPlugin(deps = {}) {
 
       await ctx.session.hook("experimental.model.resolve", async (call) => {
         if (call.kind === "title" || call.model?.providerID !== PROVIDER) return
+        log(`resolve ${call.model?.providerID}/${call.model?.id} in ${call.sessionID}`)
         const acct = await getAccount(ctx)
-        if (!active(acct) || !acct.models.has(call.model.id)) {
+        if (!active(acct) || (call.model.id !== AUTO_ID && !acct.models.has(call.model.id))) {
           if (active(acct)) log(`${call.model.id} is not one of the allowed models (${[...acct.models].join(", ")}); left alone`)
           return
         }

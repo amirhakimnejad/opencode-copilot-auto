@@ -21,10 +21,12 @@ It turns on only when OpenCode can't serve your account by itself: GitHub marks
 none of your models as pickable and none has an Auto discount. That's Copilot
 Free today; the check doesn't rely on plan names. It then:
 
+- adds **Auto (Copilot picks the model)** as `github-copilot/auto`, which
+  OpenCode 2.6 offers only on plans with an Auto discount,
 - shows the chat models GitHub allows your account in the model picker, each
   labelled **· via Auto**, because Auto decides which model answers whatever you
   pick, and
-- routes requests for those models through Auto: it asks Copilot which model to
+- routes requests for `auto` and those models through Auto: it asks Copilot which model to
   use, switches the request to it, and adds Auto's session token. Auto keeps its
   pick for the session until the token is about to expire, or until the session
   is compacted.
@@ -65,7 +67,9 @@ OpenCode 2.4 already shrinks attached photos (a 2 MB photo goes out as about
    ```
 
    or copy `index.js` to `~/.config/opencode/plugins/copilot-auto.js`.
-3. Restart OpenCode and pick any GitHub Copilot model marked **· via Auto**.
+3. Restart OpenCode and pick **Auto (Copilot picks the model)**, or any GitHub
+   Copilot model marked **· via Auto**. In an agent file, use
+   `model: github-copilot/auto`.
 
 The model that actually answered is shown under each reply.
 
@@ -92,10 +96,10 @@ endpoint so Copilot can choose a model, as Copilot's own clients do.
   request per tool step, so long tasks use it up quickly.
 - Session titles aren't routed (they would spend the allowance). Set a
   `small_model` from another provider for titles.
-- It relies on OpenCode's plugin API (`integration.connection`, `model.transform`,
-  `session.hook`) and on Copilot's `/auto` endpoint, neither of which is a
-  documented stable API. Tested with OpenCode 2.3.2 on 2026-11-18 and 2.4.1 on
-  2026-11-28. On older OpenCode versions that lack the API it does nothing
+- It relies on OpenCode's plugin API (`integration.connection`, `provider.transform`,
+  `model.transform`, `session.hook`) and on Copilot's `/auto` endpoint, neither of which is a
+  documented stable API. Tested with OpenCode 2.3.2 on 2026-11-18, 2.4.1 on
+  2026-11-28, and 2.6.4 and 2.6.6 on 2026-12-20. On older OpenCode versions that lack the API it does nothing
   (2.1 has no `experimental.model.resolve` hook, so Auto routing doesn't run there).
 - The photo removal uses the `http.request` hook and reads the request body, so it
   only understands Copilot's Responses and Chat Completions formats; anything else
